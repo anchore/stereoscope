@@ -104,7 +104,7 @@ func (p *registryImageProvider) Provide(ctx context.Context) (*image.Image, erro
 		return nil, err
 	}
 
-	ref, err := name.ParseReference(p.imageStr, prepareReferenceOptions(p.registryOptions)...)
+	ref, err := ParseRegistryReference(p.imageStr, p.registryOptions)
 	if err != nil {
 		return nil, fmt.Errorf("unable to parse registry reference=%q: %w", p.imageStr, err)
 	}
@@ -209,9 +209,7 @@ func prepareReferenceOptions(registryOptions image.RegistryOptions) []name.Optio
 func prepareRemoteOptions(ctx context.Context, ref name.Reference, registryOptions image.RegistryOptions, p *image.Platform, effectiveTransport *effectiveURLTransport) (options []remote.Option) {
 	options = append(options, remote.WithContext(ctx))
 
-	// Set the user agent to indicate what binary is making the request
-	// (e.g. syft, grype)
-	userAgent := os.Args[0]
+	userAgent := userAgent()
 	options = append(options, remote.WithUserAgent(userAgent))
 
 	if p != nil {
@@ -221,30 +219,15 @@ func prepareRemoteOptions(ctx context.Context, ref name.Reference, registryOptio
 	registryName := ref.Context().RegistryStr()
 
 	// note: the authn.Authenticator and authn.Keychain options are mutually exclusive, only one may be provided.
-	// If no explicit authenticator can be found, check if explicit Keychain has been provided, and if not, then
-	// fallback to the default keychain. With the authenticator also comes the option to configure TLS transport.
-	authenticator := registryOptions.Authenticator(registryName)
-	keychain := registryOptions.Keychain
-
-	switch {
-	case authenticator != nil:
+	authenticator, keychain := selectAuth(registryName, registryOptions)
+	if authenticator != nil {
 		options = append(options, remote.WithAuth(authenticator))
-	case keychain != nil:
+	} else {
 		options = append(options, remote.WithAuthFromKeychain(keychain))
-	default:
-		// use the Keychain specified from a docker config file.
-		log.Debugf("no registry credentials configured for %q, using the default keychain", registryName)
-		keychain = authn.DefaultKeychain
-		options = append(options, remote.WithAuthFromKeychain(keychain))
-	}
-
-	tlsConfig, err := registryOptions.TLSConfig(registryName)
-	if err != nil {
-		log.Warnf("unable to configure TLS transport: %v", err)
 	}
 
 	// one base transport, so the pull and any resume share a connection pool
-	baseTransport := getTransport(tlsConfig)
+	baseTransport := newBaseTransport(registryName, registryOptions)
 
 	// a resumed blob is reissued through its own client, authenticated the same way as the pull
 	var reopen reopenClientFunc
@@ -262,6 +245,39 @@ func prepareRemoteOptions(ctx context.Context, ref name.Reference, registryOptio
 	options = append(options, remote.WithTransport(rt))
 
 	return options
+}
+
+// userAgent names the binary making the request (e.g. syft, grype).
+func userAgent() string {
+	return os.Args[0]
+}
+
+// selectAuth picks what requests to a registry are authenticated with, and returns exactly one of
+// the two: the authenticator of an explicit credential when one is found, failing that the explicit
+// Keychain, and failing that the default keychain, which reads the docker config file.
+func selectAuth(registryName string, registryOptions image.RegistryOptions) (authn.Authenticator, authn.Keychain) {
+	if authenticator := registryOptions.Authenticator(registryName); authenticator != nil {
+		return authenticator, nil
+	}
+
+	if registryOptions.Keychain != nil {
+		return nil, registryOptions.Keychain
+	}
+
+	log.Debugf("no registry credentials configured for %q, using the default keychain", registryName)
+
+	return nil, authn.DefaultKeychain
+}
+
+// newBaseTransport builds the transport every request to a registry ends up on, with the TLS
+// settings selected for it.
+func newBaseTransport(registryName string, registryOptions image.RegistryOptions) *http.Transport {
+	tlsConfig, err := registryOptions.TLSConfig(registryName)
+	if err != nil {
+		log.Warnf("unable to configure TLS transport: %v", err)
+	}
+
+	return getTransport(tlsConfig)
 }
 
 // reopenClient lazily builds the client a resumed blob request is reissued through. it authenticates
