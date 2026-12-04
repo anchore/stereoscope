@@ -47,12 +47,17 @@ func ParseRepository(repositoryStr string, registryOptions image.RegistryOptions
 // connections open until they time out (90 seconds unless the process changed
 // http.DefaultTransport).
 //
+// An error is returned when the TLS settings selected for the registry cannot be loaded, such as a CA
+// file or client certificate that is missing or does not parse. It names the registry and the
+// path, and deliberately does not match fs.ErrNotExist. With image.RegistryOptions.InsecureUseHTTP
+// set the failure is logged as a warning instead and the options are built without those settings.
+//
 // The options are specific to the registry of ref and should not be reused for another. They
 // already carry a transport and either an authenticator or a keychain, so credentials belong in
 // registryOptions: appending remote.WithTransport discards the transport configured here, and
 // go-containerregistry rejects an authenticator and a keychain given together.
 func RemoteOptions(ctx context.Context, ref name.Reference, registryOptions image.RegistryOptions, platform *image.Platform) ([]remote.Option, error) {
-	return prepareRemoteOptions(ctx, ref, registryOptions, platform, newEffectiveURLTransport(nil)), nil
+	return prepareRemoteOptions(ctx, ref, registryOptions, platform, newEffectiveURLTransport(nil))
 }
 
 // RegistryTransport returns what go-containerregistry's transport.NewWithContext needs to reach a
@@ -75,6 +80,9 @@ func RemoteOptions(ctx context.Context, ref name.Reference, registryOptions imag
 // With image.RegistryOptions.DisableDefaultKeychain set and nothing else to present, the
 // authenticator is authn.Anonymous.
 //
+// An error is returned on the same terms as from RemoteOptions when the TLS settings cannot be
+// loaded, and when a keychain fails.
+//
 // Two things RemoteOptions sets up are left out. Blob downloads are not resumed, there being no blob
 // in a call about a registry. And nothing is retried, since go-containerregistry's retry is added by
 // its remote package and not by transport.NewWithContext.
@@ -94,7 +102,12 @@ func RegistryTransport(ctx context.Context, registry name.Registry, registryOpti
 		}
 	}
 
-	return transport.NewUserAgent(newBaseTransport(registryName, registryOptions), userAgent()), authenticator, nil
+	baseTransport, err := newBaseTransport(registryName, registryOptions)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return transport.NewUserAgent(baseTransport, userAgent()), authenticator, nil
 }
 
 // HasCredentials reports whether an authenticator, such as the one RegistryTransport returns, has

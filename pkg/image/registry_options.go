@@ -23,7 +23,15 @@ type RegistryOptions struct {
 	InsecureUseHTTP       bool
 	Credentials           []RegistryCredentials
 	Keychain              authn.Keychain
-	CAFileOrDir           string
+
+	// CAFileOrDir is a PEM file, or a directory whose *.crt, *.pem and *.cert files are PEM, holding
+	// certificate authorities to trust in addition to the system roots. It is not read when
+	// InsecureSkipTLSVerify is set.
+	//
+	// The OCI registry provider fails a pull when this, or a client certificate or key in the
+	// Credentials selected for the registry, cannot be loaded. With InsecureUseHTTP set it logs a
+	// warning and carries on without them instead, since they may never be used.
+	CAFileOrDir string
 
 	// DisableBlobResume turns off resuming a registry blob download from where it stopped when the
 	// connection drops partway through, so the layer fails outright instead. Resuming is on by
