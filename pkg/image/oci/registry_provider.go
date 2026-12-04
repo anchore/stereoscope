@@ -248,7 +248,15 @@ func prepareRemoteOptions(ctx context.Context, ref name.Reference, registryOptio
 
 	// Use our custom transport that captures effective URLs after redirects
 	rt := getTransportWithEffectiveURL(baseTransport, effectiveTransport, reopen)
+	if policy, ok := retryPolicyFor(registryOptions); ok {
+		// directly above the resumable transport, where go-containerregistry's own retry (switched
+		// off by retryOptions) would otherwise be the next thing up. everything the options are used
+		// for passes through here, the registry ping and token exchange included. the requests a
+		// resume makes do not: they go out through the reopen client, on the stall budget it has
+		effectiveTransport.base = newRetryTransport(effectiveTransport.base, policy)
+	}
 	options = append(options, remote.WithTransport(rt))
+	options = append(options, retryOptions(registryOptions)...)
 
 	return options, nil
 }
@@ -286,8 +294,8 @@ func selectAuth(registryName string, registryOptions image.RegistryOptions) (aut
 }
 
 // newBaseTransport builds the transport every request to a registry ends up on, with the TLS
-// settings selected for it. settings that cannot be loaded are an error, unless the caller asked for
-// plain HTTP outright.
+// settings selected for it and the timeouts the caller asked for. settings that cannot be loaded are
+// an error, unless the caller asked for plain HTTP outright.
 func newBaseTransport(registryName string, registryOptions image.RegistryOptions) (*http.Transport, error) {
 	tlsConfig, err := registryOptions.TLSConfig(registryName)
 	if err != nil {
@@ -308,7 +316,10 @@ func newBaseTransport(registryName string, registryOptions image.RegistryOptions
 		tlsConfig = nil
 	}
 
-	return getTransport(tlsConfig), nil
+	baseTransport := getTransport(tlsConfig)
+	applyTransportTimeouts(baseTransport, registryOptions)
+
+	return baseTransport, nil
 }
 
 // reopenClient lazily builds the client a resumed blob request is reissued through. it authenticates
