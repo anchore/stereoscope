@@ -34,6 +34,25 @@ type RegistryOptions struct {
 	// warning and carries on without them instead, since they may never be used.
 	CAFileOrDir string
 
+	// RequireHTTPS makes the OCI registry provider refuse to send any request that is not https, and
+	// fail with an error wrapping oci.ErrHTTPSRequired instead. It is off by default.
+	//
+	// It exists because plain HTTP is not only used when InsecureUseHTTP asks for it.
+	// go-containerregistry takes a registry on a loopback, private (10/8, 172.16/12, 192.168/16) or
+	// .local address, or named localhost with a port, to be one that may speak plain HTTP, and for
+	// those it tries http beside https and uses whichever answers. A caller that set nothing insecure
+	// and expects a verified TLS connection therefore has its credentials sent in the clear to such
+	// a registry whenever the https attempt fails, which anyone able to interfere with that attempt
+	// can arrange. A caller that must never do that sets this.
+	//
+	// It covers every request made on the registry's behalf, not only those to the registry: the
+	// ping and token exchange, a redirect to blob storage (an https registry redirecting to http is
+	// refused), a foreign layer URL from a manifest, and a resumed blob. A refused request never
+	// opens a connection. A registry on a private address is still reached over https.
+	//
+	// InsecureUseHTTP is its opposite, and setting both is an error rather than one of them winning.
+	RequireHTTPS bool
+
 	// DisableBlobResume turns off resuming a registry blob download from where it stopped when the
 	// connection drops partway through, so the layer fails outright instead. Resuming is on by
 	// default, and applies to the OCI registry provider only. It also turns off what comes with it:
