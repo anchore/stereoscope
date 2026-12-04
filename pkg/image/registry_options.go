@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/docker/go-connections/tlsconfig"
@@ -60,6 +61,72 @@ type RegistryOptions struct {
 	// username without a password, say) is skipped rather than rejected, as it is without this
 	// option, so the call may still be anonymous. An explicit Keychain is always consulted.
 	DisableDefaultKeychain bool
+
+	// RetryAttempts is how many times in total the OCI registry provider sends a registry request
+	// that fails. 1 means a request is never retried. Zero or less means 3 when RetryBackoff is set.
+	//
+	// With both RetryAttempts and RetryBackoff at zero or less, retrying is left to
+	// go-containerregistry, as it was before either existed: 3 attempts, one second and then three
+	// apart, of a request that fails on a dropped connection or a TLS handshake timeout, or is
+	// answered 408, 429, 499, 500, 502, 503, 504 or 522. It does not retry a request that timed out
+	// connecting or waiting for response headers, a wait cannot be interrupted, and nothing is logged.
+	//
+	// Setting either one hands the retry to the provider instead, with go-containerregistry's
+	// switched off so that attempts are not multiplied. It retries the same failures, and also a
+	// request that ran into DialTimeout or ResponseHeaderTimeout (any network timeout that is not the
+	// context's own deadline). Cancelling the context, or reaching its deadline, ends a wait at once
+	// and no further attempt is made. Each retry is logged at debug level.
+	//
+	// The retry covers every request up to the point its response headers arrive: the registry
+	// ping, the token exchange, manifests, and the start of each blob. A blob that drops mid-stream
+	// is not retried but resumed, on a budget of its own that DisableBlobResume turns off, and the
+	// requests a resume makes are not retried here. A request with a body that cannot be sent again
+	// is never retried, which no request of a pull has.
+	RetryAttempts int
+
+	// RetryBackoff is the wait before the first retry of a registry request. Each later wait is three
+	// times the one before it, up to a tenth is added to each at random, and no single wait is longer
+	// than one minute. Zero or less means one second when RetryAttempts is set. See RetryAttempts for
+	// what is retried, and for what leaving both unset means.
+	//
+	// At the default backoff, 5 attempts wait about 40 seconds in total, and each attempt after that
+	// adds a minute.
+	RetryBackoff time.Duration
+
+	// DialTimeout bounds establishing a connection to the registry. It is applied on top of the
+	// dialer inherited from http.DefaultTransport, which has a timeout of its own (30 seconds unless
+	// the process changed it), so it can shorten that but not extend it. Zero or less leaves the
+	// inherited behavior alone.
+	//
+	// It wraps the transport's DialContext, and its DialTLSContext when the process set one (which
+	// then covers the TLS handshake as well, since that function performs it). A process that set
+	// only the deprecated Dial or DialTLS on http.DefaultTransport keeps that dialer and gets no
+	// bound from this, as neither takes a context.
+	//
+	// A request that runs into it is retried when RetryAttempts or RetryBackoff is set, and not
+	// otherwise.
+	DialTimeout time.Duration
+
+	// TLSHandshakeTimeout bounds the TLS handshake with the registry. Zero or less keeps the value
+	// inherited from http.DefaultTransport (10 seconds unless the process changed it). It does not
+	// apply to a connection made by a DialTLSContext or DialTLS the process set on
+	// http.DefaultTransport, which perform the handshake themselves.
+	//
+	// A request that runs into it is retried, whether or not RetryAttempts or RetryBackoff is set.
+	TLSHandshakeTimeout time.Duration
+
+	// ResponseHeaderTimeout bounds the wait for a registry to start answering once a request has been
+	// sent. It does not limit how long a response body takes to read, so it is safe for large blobs.
+	// Zero or less keeps the value inherited from http.DefaultTransport, which by default is no limit,
+	// leaving only the context to end a request the registry never answers.
+	//
+	// A request that runs into it is retried when RetryAttempts or RetryBackoff is set, and not
+	// otherwise.
+	//
+	// The requests that resume a dropped blob share the transport, so each of them is held to the
+	// shorter of this and the two minutes a resume allows for a response. They are not retried here:
+	// one that goes unanswered counts against the resume's own budget.
+	ResponseHeaderTimeout time.Duration
 }
 
 type credentialSelection struct {

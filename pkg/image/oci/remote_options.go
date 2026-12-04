@@ -3,13 +3,16 @@ package oci
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 
+	"github.com/anchore/stereoscope/internal/log"
 	"github.com/anchore/stereoscope/pkg/image"
 )
 
@@ -35,9 +38,10 @@ func ParseRepository(repositoryStr string, registryOptions image.RegistryOptions
 // RemoteOptions returns the go-containerregistry options the registry provider uses to reach the
 // registry of the given reference: the context, the user agent, the credentials and TLS settings
 // selected from registryOptions for that registry, and a transport that resumes blob downloads
-// dropped mid-stream (unless image.RegistryOptions.DisableBlobResume is set). It is meant for a
-// caller that makes registry calls the provider does not (listing tags or a HEAD on a manifest, say)
-// and needs them to authenticate and connect exactly as a pull would.
+// dropped mid-stream (unless image.RegistryOptions.DisableBlobResume is set), along with any retry
+// and timeout settings. It is meant for a caller that makes registry calls the provider does not
+// (listing tags or a HEAD on a manifest, say) and needs them to authenticate and connect exactly as
+// a pull would.
 //
 // The reference should come from ParseRegistryReference. A nil platform leaves the platform to
 // go-containerregistry, whereas the provider picks a default one when resolving an image index.
@@ -51,6 +55,11 @@ func ParseRepository(repositoryStr string, registryOptions image.RegistryOptions
 // file or client certificate that is missing or does not parse. It names the registry and the
 // path, and deliberately does not match fs.ErrNotExist. With image.RegistryOptions.InsecureUseHTTP
 // set the failure is logged as a warning instead and the options are built without those settings.
+//
+// With image.RegistryOptions.RetryAttempts or RetryBackoff set, a failed request is retried by the
+// transport these options carry and go-containerregistry's own retry is switched off. That retry is
+// built for reads. A push made with the options loses go-containerregistry's retry of a whole blob
+// upload, and a request whose body cannot be replayed is not retried at all.
 //
 // The options are specific to the registry of ref and should not be reused for another. They
 // already carry a transport and either an authenticator or a keychain, so credentials belong in
@@ -80,9 +89,13 @@ func RemoteOptions(ctx context.Context, ref name.Reference, registryOptions imag
 // An error is returned on the same terms as from RemoteOptions when the TLS settings cannot be
 // loaded, and when a keychain fails.
 //
-// Two things RemoteOptions sets up are left out. Blob downloads are not resumed, there being no blob
-// in a call about a registry. And nothing is retried, since go-containerregistry's retry is added by
-// its remote package and not by transport.NewWithContext.
+// The round tripper has the image.RegistryOptions timeouts applied. With RetryAttempts or
+// RetryBackoff set it also retries a failed request exactly as RemoteOptions does, the ping and
+// token exchange transport.NewWithContext makes included. With neither set nothing is retried,
+// which is where the two differ: go-containerregistry's own retry is added by its remote package
+// and not by transport.NewWithContext.
+//
+// Blob downloads are not resumed, there being no blob in a call about a registry.
 //
 // Every call builds a transport with a connection pool of its own, so build it once and reuse it
 // for all calls to the same registry. It is specific to that registry and should not be used for
@@ -104,5 +117,74 @@ func RegistryTransport(ctx context.Context, registry name.Registry, registryOpti
 		return nil, nil, err
 	}
 
-	return transport.NewUserAgent(baseTransport, userAgent()), authenticator, nil
+	var roundTripper http.RoundTripper = baseTransport
+	if policy, ok := retryPolicyFor(registryOptions); ok {
+		roundTripper = newRetryTransport(roundTripper, policy)
+	}
+
+	return transport.NewUserAgent(roundTripper, userAgent()), authenticator, nil
+}
+
+// retryOptions switches off go-containerregistry's retry of a failed request when the caller asked
+// for a retry of their own, which retryTransport then performs. left on, every attempt made here
+// would be made again that many times over. it returns nothing otherwise, so that
+// go-containerregistry's defaults, and any change to them upstream, apply untouched.
+func retryOptions(registryOptions image.RegistryOptions) []remote.Option {
+	if _, ok := retryPolicyFor(registryOptions); !ok {
+		return nil
+	}
+
+	// a single step is one attempt and no wait
+	return []remote.Option{remote.WithRetryBackoff(remote.Backoff{Steps: 1})}
+}
+
+// applyTransportTimeouts sets the timeouts the caller asked for on the base transport, which the pull
+// and any resumed blob request share, so both are held to them.
+func applyTransportTimeouts(rt *http.Transport, registryOptions image.RegistryOptions) {
+	if registryOptions.TLSHandshakeTimeout > 0 {
+		rt.TLSHandshakeTimeout = registryOptions.TLSHandshakeTimeout
+	}
+
+	if registryOptions.ResponseHeaderTimeout > 0 {
+		rt.ResponseHeaderTimeout = registryOptions.ResponseHeaderTimeout
+	}
+
+	timeout := registryOptions.DialTimeout
+	if timeout <= 0 {
+		return
+	}
+
+	// the inherited dialers are wrapped rather than replaced, so that whatever the process set up on
+	// http.DefaultTransport (a custom resolver, say) still applies
+	switch {
+	case rt.DialContext != nil:
+		rt.DialContext = dialWithin(timeout, rt.DialContext)
+	case rt.Dial == nil: //nolint:staticcheck // deprecated, but still what the transport dials with when set
+		// what the transport falls back to with no dialer at all
+		rt.DialContext = dialWithin(timeout, (&net.Dialer{}).DialContext)
+	default:
+		// a dialer that takes no context cannot be given a deadline. setting DialContext beside it
+		// would take the process's dialer out of use, which is worse than not bounding it
+		log.Debugf("registry DialTimeout of %s not applied: http.DefaultTransport dials with the deprecated Dial, which takes no context", timeout)
+	}
+
+	// used in place of DialContext for https when set. the deprecated DialTLS is left alone for the
+	// same reason as Dial
+	if rt.DialTLSContext != nil {
+		rt.DialTLSContext = dialWithin(timeout, rt.DialTLSContext)
+	}
+}
+
+type dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// dialWithin bounds a dialer by a timeout of its own, on top of whatever the context it is called
+// with allows.
+func dialWithin(timeout time.Duration, dial dialFunc) dialFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// the deadline only governs the dial, so cancelling on return leaves the connection alone
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+
+		return dial(ctx, network, addr)
+	}
 }
