@@ -4,9 +4,15 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
@@ -17,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anchore/stereoscope/pkg/file"
 	"github.com/anchore/stereoscope/pkg/image"
 )
 
@@ -150,4 +157,179 @@ func Test_RemoteOptions(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, digests["s390x"], digest)
 	})
+}
+
+func Test_RegistryProvider_DisableDefaultKeychain(t *testing.T) {
+	// the docker config the default keychain would find holds working credentials for the registry,
+	// so the pull succeeding or not shows whether that file was consulted
+	upstream := makeRegistry(t)
+	pushRandomRegistryImage(t, upstream, "my-image", "the-tag")
+	guarded, _ := truncatingProxy(t, upstream, 0)
+	useDockerConfigWithCredentials(t, guarded)
+
+	imageStr := fmt.Sprintf("%s/my-image:the-tag", guarded)
+	provide := func(t *testing.T, registryOptions image.RegistryOptions) (*image.Image, error) {
+		t.Helper()
+
+		generator := file.TempDirGenerator{}
+		t.Cleanup(func() { _ = generator.Cleanup() })
+
+		return NewRegistryProvider(&generator, registryOptions, imageStr, nil).Provide(context.Background())
+	}
+
+	t.Run("the default keychain is used by default", func(t *testing.T) {
+		img, err := provide(t, image.RegistryOptions{})
+		require.NoError(t, err)
+		require.NotNil(t, img)
+		require.NoError(t, img.Cleanup())
+	})
+
+	t.Run("the default keychain is not used when disabled", func(t *testing.T) {
+		img, err := provide(t, image.RegistryOptions{DisableDefaultKeychain: true})
+		assert.Nil(t, img)
+
+		var transportErr *transport.Error
+		require.ErrorAs(t, err, &transportErr)
+		assert.Equal(t, http.StatusUnauthorized, transportErr.StatusCode)
+	})
+
+	t.Run("credentials that do not match the registry do not bring the default keychain back", func(t *testing.T) {
+		img, err := provide(t, image.RegistryOptions{
+			DisableDefaultKeychain: true,
+			Credentials: []image.RegistryCredentials{
+				{Authority: "registry.example.com", Username: "someone", Password: "else"},
+			},
+		})
+		assert.Nil(t, img)
+
+		var transportErr *transport.Error
+		require.ErrorAs(t, err, &transportErr)
+		assert.Equal(t, http.StatusUnauthorized, transportErr.StatusCode)
+	})
+
+	t.Run("an entry that yields no authenticator is skipped, leaving the call anonymous", func(t *testing.T) {
+		img, err := provide(t, image.RegistryOptions{
+			DisableDefaultKeychain: true,
+			Credentials:            []image.RegistryCredentials{{Authority: guarded, Username: "user"}},
+		})
+		assert.Nil(t, img)
+
+		var transportErr *transport.Error
+		require.ErrorAs(t, err, &transportErr)
+		assert.Equal(t, http.StatusUnauthorized, transportErr.StatusCode)
+	})
+
+	t.Run("an explicit keychain is still consulted when disabled", func(t *testing.T) {
+		img, err := provide(t, image.RegistryOptions{
+			DisableDefaultKeychain: true,
+			Keychain:               &staticKeychain{authenticator: authn.FromConfig(authn.AuthConfig{Username: "user", Password: "pass"})},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, img)
+		require.NoError(t, img.Cleanup())
+	})
+
+	t.Run("supplied credentials still work when disabled", func(t *testing.T) {
+		img, err := provide(t, image.RegistryOptions{
+			DisableDefaultKeychain: true,
+			Credentials:            []image.RegistryCredentials{{Authority: guarded, Username: "user", Password: "pass"}},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, img)
+		require.NoError(t, img.Cleanup())
+	})
+}
+
+func Test_RegistryProvider_DisableDefaultKeychain_resumedBlob(t *testing.T) {
+	// a blob dropped mid-stream is reissued through a client of its own, which resolves credentials
+	// separately from the pull and so has to be told about the option separately too. the registry
+	// here never asks for credentials, so any that show up were volunteered from the docker config
+	upstream := makeRegistry(t)
+	pushRandomRegistryImage(t, upstream, "my-image", "the-tag")
+
+	tests := []struct {
+		name            string
+		options         image.RegistryOptions
+		wantCredentials bool
+	}{
+		{
+			// the control, showing the docker config is found and its credentials do reach the proxy
+			name:            "the default keychain is used by default",
+			wantCredentials: true,
+		},
+		{
+			name:    "nothing is presented when disabled",
+			options: image.RegistryOptions{DisableDefaultKeychain: true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dropping, truncations := truncatingProxy(t, upstream, 1)
+			open, presented := credentialRecordingProxy(t, dropping)
+			useDockerConfigWithCredentials(t, open)
+
+			generator := file.TempDirGenerator{}
+			t.Cleanup(func() { _ = generator.Cleanup() })
+
+			img, err := NewRegistryProvider(&generator, tt.options, open+"/my-image:the-tag", nil).Provide(context.Background())
+			require.NoError(t, err)
+			require.NoError(t, img.Cleanup())
+
+			// two layers and a config, each dropped once, or nothing was resumed at all
+			require.Equal(t, 3, truncations())
+
+			var resumed []string
+			for _, request := range presented() {
+				if strings.Contains(request, "Range=bytes") {
+					resumed = append(resumed, request)
+				}
+			}
+			if tt.wantCredentials {
+				assert.Len(t, resumed, 3, "every resumed request should have carried the docker config credentials")
+				return
+			}
+			assert.Empty(t, presented(), "credentials from the docker config reached the registry")
+		})
+	}
+}
+
+// credentialRecordingProxy stands an open registry in front of one made by truncatingProxy: it asks
+// for no credentials, records every request that arrives with some anyway, and supplies the ones
+// the proxy behind it wants. it returns its host and the requests recorded so far.
+func credentialRecordingProxy(t *testing.T, guarded string) (string, func() []string) {
+	t.Helper()
+
+	var mu sync.Mutex
+	var presented []string
+
+	forward := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.Out.URL.Scheme = "http"
+			r.Out.URL.Host = guarded
+			r.Out.Host = guarded
+			r.Out.SetBasicAuth("user", "pass")
+		},
+		// what arrived of a blob has to be passed on before the proxy behind drops it, or the pull
+		// sees a request that failed outright rather than a body cut short
+		FlushInterval: -1,
+		// the drop is an error here, and an expected one
+		ErrorLog: log.New(io.Discard, "", 0),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			mu.Lock()
+			presented = append(presented, fmt.Sprintf("%s %s Range=%s", r.Method, r.URL.Path, r.Header.Get("Range")))
+			mu.Unlock()
+		}
+		forward.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	return strings.TrimPrefix(srv.URL, "http://"), func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+
+		return append([]string(nil), presented...)
+	}
 }

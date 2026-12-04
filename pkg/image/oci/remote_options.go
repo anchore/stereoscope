@@ -72,6 +72,8 @@ func RemoteOptions(ctx context.Context, ref name.Reference, registryOptions imag
 // The registry should come from ParseRegistry. The credentials are selected as they are for a pull,
 // except that a keychain is asked here, once, about the registry rather than about a repository in
 // it, so an entry it holds for one repository only is not found. The context bounds that lookup.
+// With image.RegistryOptions.DisableDefaultKeychain set and nothing else to present, the
+// authenticator is authn.Anonymous.
 //
 // Two things RemoteOptions sets up are left out. Blob downloads are not resumed, there being no blob
 // in a call about a registry. And nothing is retried, since go-containerregistry's retry is added by

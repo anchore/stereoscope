@@ -204,6 +204,29 @@ func Test_RegistryTransport(t *testing.T) {
 				require.NoError(t, pingRegistry(context.Background(), t, registry.host(), image.RegistryOptions{}))
 			})
 
+			t.Run("the default keychain is not consulted when disabled", func(t *testing.T) {
+				useDockerConfigWithCredentials(t, registry.host())
+				before := len(registry.seen())
+
+				err := pingRegistry(context.Background(), t, registry.host(), image.RegistryOptions{DisableDefaultKeychain: true})
+
+				var transportErr *transport.Error
+				require.ErrorAs(t, err, &transportErr)
+				assert.Equal(t, http.StatusUnauthorized, transportErr.StatusCode)
+				for _, request := range registry.seen()[before:] {
+					assert.Empty(t, request.authorization, "credentials from the docker config reached %s", request.path)
+				}
+			})
+
+			t.Run("an explicit keychain is still consulted when disabled", func(t *testing.T) {
+				keychain := &staticKeychain{authenticator: authn.FromConfig(authn.AuthConfig{Username: "user", Password: "pass"})}
+
+				require.NoError(t, pingRegistry(context.Background(), t, registry.host(), image.RegistryOptions{
+					DisableDefaultKeychain: true,
+					Keychain:               keychain,
+				}))
+			})
+
 			t.Run("the user agent is the provider's", func(t *testing.T) {
 				require.NoError(t, pingRegistry(context.Background(), t, registry.host(), credentials("pass")))
 
@@ -213,6 +236,15 @@ func Test_RegistryTransport(t *testing.T) {
 			})
 		})
 	}
+
+	t.Run("with the default keychain disabled and nothing else, the authenticator is anonymous", func(t *testing.T) {
+		registry, err := ParseRegistry("registry.example.com", image.RegistryOptions{})
+		require.NoError(t, err)
+
+		_, authenticator, err := RegistryTransport(context.Background(), registry, image.RegistryOptions{DisableDefaultKeychain: true})
+		require.NoError(t, err)
+		assert.Equal(t, authn.Anonymous, authenticator)
+	})
 
 	t.Run("a keychain that fails is an error naming the registry", func(t *testing.T) {
 		registry, err := ParseRegistry("registry.example.com", image.RegistryOptions{})
@@ -278,6 +310,24 @@ func Test_HasCredentials(t *testing.T) {
 		},
 		{
 			name: "the default keychain finding nothing",
+		},
+		{
+			name:         "the default keychain disabled, with an entry it would have found",
+			options:      image.RegistryOptions{DisableDefaultKeychain: true},
+			dockerConfig: true,
+		},
+		{
+			name: "the default keychain disabled, beside an entry that yields no authenticator",
+			options: image.RegistryOptions{
+				DisableDefaultKeychain: true,
+				Credentials:            []image.RegistryCredentials{{Authority: registryHost, Username: "user"}},
+			},
+			dockerConfig: true,
+		},
+		{
+			name:    "the default keychain disabled, with an explicit keychain that has an entry",
+			options: image.RegistryOptions{DisableDefaultKeychain: true, Keychain: &staticKeychain{authenticator: valid}},
+			want:    true,
 		},
 	}
 

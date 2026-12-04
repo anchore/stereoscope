@@ -254,7 +254,8 @@ func userAgent() string {
 
 // selectAuth picks what requests to a registry are authenticated with, and returns exactly one of
 // the two: the authenticator of an explicit credential when one is found, failing that the explicit
-// Keychain, and failing that the default keychain, which reads the docker config file.
+// Keychain, and failing that the default keychain, which reads the docker config file, or anonymous
+// access when the caller ruled the default keychain out.
 func selectAuth(registryName string, registryOptions image.RegistryOptions) (authn.Authenticator, authn.Keychain) {
 	if authenticator := registryOptions.Authenticator(registryName); authenticator != nil {
 		return authenticator, nil
@@ -262,6 +263,15 @@ func selectAuth(registryName string, registryOptions image.RegistryOptions) (aut
 
 	if registryOptions.Keychain != nil {
 		return nil, registryOptions.Keychain
+	}
+
+	if registryOptions.DisableDefaultKeychain {
+		// an authenticator rather than nothing, which go-containerregistry would also take for
+		// anonymous, so that a resumed blob is reissued anonymously as well instead of resolving
+		// against a nil keychain
+		log.Debugf("no usable registry credentials found for %q, using anonymous access", registryName)
+
+		return authn.Anonymous, nil
 	}
 
 	log.Debugf("no registry credentials configured for %q, using the default keychain", registryName)
