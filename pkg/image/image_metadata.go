@@ -23,6 +23,21 @@ type Metadata struct {
 	Architecture   string
 	Variant        string
 	OS             string
+	// --- below fields are only set when the image was selected from an image index (a manifest list). The zero
+	// values mean the source was not resolved through an index, or that the provider cannot tell.
+
+	// RawIndex is the index byte for byte as the source held it: the body a registry served, or the blob stored
+	// in an OCI layout. The index in a layout is the one a registry served for the same image only if the tool
+	// that wrote the layout preserved digests, which a tool that converts manifests on the way in does not.
+	RawIndex []byte
+	// IndexDigest is the digest of the index, where ManifestDigest is that of the image selected from it. It is
+	// always the sha256 of RawIndex, the convention WithManifest follows for ManifestDigest, so it is not the
+	// digest the source used when it addressed the index by another algorithm (a sha512 reference or
+	// descriptor). For a registry that digest remains in RepoDigests.
+	IndexDigest string
+	// IndexMediaType is the media type the source gave for the index, where MediaType is that of the image
+	// selected from it. It may be empty, so test IndexDigest to tell whether an index was recorded.
+	IndexMediaType v1Types.MediaType
 }
 
 // readImageMetadata extracts the most pertinent information from the underlying image tar.
