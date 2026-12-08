@@ -65,6 +65,11 @@ func ParseRepository(repositoryStr string, registryOptions image.RegistryOptions
 // built for reads. A push made with the options loses go-containerregistry's retry of a whole blob
 // upload, and a request whose body cannot be replayed is not retried at all.
 //
+// With image.RegistryOptions.AllowPrivateAddresses set, the transport follows a redirect to a private
+// address, and answers a bearer challenge whose realm is on one, where go-containerregistry would
+// refuse to. What it will not be led to fails with an error wrapping ErrAddressNotAllowed, or with
+// go-containerregistry's own refusal.
+//
 // The options are specific to the registry of ref and should not be reused for another. They
 // already carry a transport and either an authenticator or a keychain, so credentials belong in
 // registryOptions: appending remote.WithTransport discards the transport configured here, and
@@ -107,6 +112,12 @@ func RemoteOptions(ctx context.Context, ref name.Reference, registryOptions imag
 // With image.RegistryOptions.RequireHTTPS set, the round tripper refuses any request that is not
 // https, as RemoteOptions does.
 //
+// With image.RegistryOptions.AllowPrivateAddresses set, the round tripper follows a redirect to a
+// private address and answers a bearer challenge whose realm is on one, as RemoteOptions does. A
+// registry with such a realm then looks to transport.NewWithContext like one that asks for no
+// token: the round tripper obtains it and adds it to each request, and credentials the token
+// service rejects fail the ping with a *transport.Error carrying its status.
+//
 // Blob downloads are not resumed, there being no blob in a call about a registry.
 //
 // Every call builds a transport with a connection pool of its own, so build it once and reuse it
@@ -129,12 +140,15 @@ func RegistryTransport(ctx context.Context, registry name.Registry, registryOpti
 		return nil, nil, err
 	}
 
-	return transport.NewUserAgent(registryRoundTripper(baseTransport, registryOptions), userAgent()), authenticator, nil
+	guarded := allowPrivateAddresses(requireHTTPS(baseTransport, registryOptions), registryName, registryOptions, userAgent(),
+		func(context.Context) (authn.Authenticator, error) { return authenticator, nil })
+
+	return transport.NewUserAgent(registryRoundTripper(guarded, registryOptions), userAgent()), authenticator, nil
 }
 
-// registryRoundTripper puts what RegistryTransport adds of its own on top of the base transport.
-func registryRoundTripper(baseTransport *http.Transport, registryOptions image.RegistryOptions) http.RoundTripper {
-	return newRetryTransport(requireHTTPS(baseTransport, registryOptions), registryRetryPolicy(registryOptions))
+// registryRoundTripper puts the retry RegistryTransport always makes on top of the guarded transport.
+func registryRoundTripper(guarded http.RoundTripper, registryOptions image.RegistryOptions) http.RoundTripper {
+	return newRetryTransport(guarded, registryRetryPolicy(registryOptions))
 }
 
 // retryOptions switches off go-containerregistry's retry of a failed request when the caller asked

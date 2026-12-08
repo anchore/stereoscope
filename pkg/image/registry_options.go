@@ -55,6 +55,41 @@ type RegistryOptions struct {
 	// does and does not say about the registry.
 	RequireHTTPS bool
 
+	// AllowPrivateAddresses lets the OCI registry provider follow a registry to a private address
+	// that go-containerregistry refuses. It is off by default.
+	//
+	// go-containerregistry will not let a registry send it to an IP address literal that is loopback,
+	// private, link-local or unspecified, unless that is the registry's own host: not by a redirect
+	// (a registry handing a blob to object storage at 10.0.0.9, say), and not as the realm of a
+	// bearer challenge (a registry at 10.0.0.5:5050 whose token service is https://10.0.0.5/jwt/auth).
+	// That protects a caller pointed at a registry somebody else chose from being made to send
+	// requests into its own network. It also breaks registries that live in a data center and are
+	// addressed by IP, which whoever runs the caller can say is expected by setting this.
+	//
+	// With it set, a redirect of a GET or HEAD, and the realm of a bearer challenge, may name:
+	//   - a private address (10/8, 172.16/12, 192.168/16, fc00::/7);
+	//   - a loopback address, only when the registry itself is on loopback or named localhost.
+	//
+	// They may never name a link-local address (169.254/16, which holds the instance metadata
+	// service of most clouds, and fe80::/10), fd00:ec2::254, a multicast or unspecified address, or
+	// an address written in a form that cannot be told apart from one of those. Those stay refused,
+	// as does everything else go-containerregistry refuses. Nothing it allows today is narrowed, and
+	// a host given by name is treated as it is without this option, whatever it resolves to.
+	//
+	// A redirect to a private address is followed for at most 10 hops, each held to the same rule,
+	// and none of them is sent the Authorization header of the request that was redirected. When a
+	// bearer realm is on a private address the provider performs the token exchange itself: the
+	// credentials selected for the registry go to that realm, as the protocol has it, and nowhere
+	// else. Requests with a body are not authenticated this way, so the option serves reads, and a
+	// failed token request is not retried by RetryAttempts.
+	//
+	// Plain HTTP is not widened by it. A redirect or realm that is http, for a registry reached over
+	// https, is followed only when InsecureUseHTTP is set as well, and never with RequireHTTPS.
+	//
+	// It does not cover a foreign layer URL in a manifest or the Link header of a tag listing, which
+	// go-containerregistry checks without making a request that could be answered for it.
+	AllowPrivateAddresses bool
+
 	// DisableBlobResume turns off resuming a registry blob download from where it stopped when the
 	// connection drops partway through, so the layer fails outright instead. Resuming is on by
 	// default, and applies to the OCI registry provider only. It also turns off what comes with it:

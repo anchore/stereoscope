@@ -234,17 +234,21 @@ func prepareRemoteOptions(ctx context.Context, ref name.Reference, registryOptio
 	if err != nil {
 		return nil, err
 	}
-	baseTransport := requireHTTPS(transportForRegistry, registryOptions)
+	credentials := func(ctx context.Context) (authn.Authenticator, error) {
+		if authenticator != nil {
+			return authenticator, nil
+		}
+		return authn.Resolve(ctx, keychain, ref.Context())
+	}
+
+	// beneath everything that issues a request on the registry's behalf, the resume included, so
+	// that a redirect or token realm on a private address is treated the same wherever it turns up
+	baseTransport := allowPrivateAddresses(requireHTTPS(transportForRegistry, registryOptions), registryName, registryOptions, userAgent, credentials)
 
 	// a resumed blob is reissued through its own client, authenticated the same way as the pull
 	var reopen reopenClientFunc
 	if !registryOptions.DisableBlobResume {
-		reopen = reopenClient(ref, baseTransport, userAgent, func(ctx context.Context) (authn.Authenticator, error) {
-			if authenticator != nil {
-				return authenticator, nil
-			}
-			return authn.Resolve(ctx, keychain, ref.Context())
-		})
+		reopen = reopenClient(ref, baseTransport, userAgent, credentials)
 	}
 
 	// Use our custom transport that captures effective URLs after redirects
