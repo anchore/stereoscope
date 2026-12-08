@@ -56,6 +56,10 @@ func ParseRepository(repositoryStr string, registryOptions image.RegistryOptions
 // path, and deliberately does not match fs.ErrNotExist. With image.RegistryOptions.InsecureUseHTTP
 // set the failure is logged as a warning instead and the options are built without those settings.
 //
+// With image.RegistryOptions.RequireHTTPS set, the transport these options carry refuses any request
+// that is not https with an error wrapping ErrHTTPSRequired, and setting InsecureUseHTTP beside it
+// is an error here.
+//
 // With image.RegistryOptions.RetryAttempts or RetryBackoff set, a failed request is retried by the
 // transport these options carry and go-containerregistry's own retry is switched off. That retry is
 // built for reads. A push made with the options loses go-containerregistry's retry of a whole blob
@@ -100,6 +104,9 @@ func RemoteOptions(ctx context.Context, ref name.Reference, registryOptions imag
 // so with the fields unset it differs from RemoteOptions in the ways RetryAttempts lists: a request
 // that timed out is retried, and a wait ends with the context.
 //
+// With image.RegistryOptions.RequireHTTPS set, the round tripper refuses any request that is not
+// https, as RemoteOptions does.
+//
 // Blob downloads are not resumed, there being no blob in a call about a registry.
 //
 // Every call builds a transport with a connection pool of its own, so build it once and reuse it
@@ -127,7 +134,7 @@ func RegistryTransport(ctx context.Context, registry name.Registry, registryOpti
 
 // registryRoundTripper puts what RegistryTransport adds of its own on top of the base transport.
 func registryRoundTripper(baseTransport *http.Transport, registryOptions image.RegistryOptions) http.RoundTripper {
-	return newRetryTransport(baseTransport, registryRetryPolicy(registryOptions))
+	return newRetryTransport(requireHTTPS(baseTransport, registryOptions), registryRetryPolicy(registryOptions))
 }
 
 // retryOptions switches off go-containerregistry's retry of a failed request when the caller asked

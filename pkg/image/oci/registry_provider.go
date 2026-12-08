@@ -230,10 +230,11 @@ func prepareRemoteOptions(ctx context.Context, ref name.Reference, registryOptio
 	}
 
 	// one base transport, so the pull and any resume share a connection pool
-	baseTransport, err := newBaseTransport(registryName, registryOptions)
+	transportForRegistry, err := newBaseTransport(registryName, registryOptions)
 	if err != nil {
 		return nil, err
 	}
+	baseTransport := requireHTTPS(transportForRegistry, registryOptions)
 
 	// a resumed blob is reissued through its own client, authenticated the same way as the pull
 	var reopen reopenClientFunc
@@ -297,6 +298,10 @@ func selectAuth(registryName string, registryOptions image.RegistryOptions) (aut
 // settings selected for it and the timeouts the caller asked for. settings that cannot be loaded are
 // an error, unless the caller asked for plain HTTP outright.
 func newBaseTransport(registryName string, registryOptions image.RegistryOptions) (*http.Transport, error) {
+	if registryOptions.RequireHTTPS && registryOptions.InsecureUseHTTP {
+		return nil, errSchemeOptionsContradict
+	}
+
 	tlsConfig, err := registryOptions.TLSConfig(registryName)
 	if err != nil {
 		// formatted rather than wrapped. a missing CA file or client certificate is a not-exist error,
@@ -387,11 +392,11 @@ func getTransport(tlsConfig *tls.Config) *http.Transport {
 	return rt
 }
 
-func getTransportWithEffectiveURL(baseTransport *http.Transport, effectiveTransport *effectiveURLTransport, reopen reopenClientFunc) http.RoundTripper {
+func getTransportWithEffectiveURL(baseTransport http.RoundTripper, effectiveTransport *effectiveURLTransport, reopen reopenClientFunc) http.RoundTripper {
 	// resume large blob downloads that the registry drops mid-stream. this must sit closest to
 	// the base transport so that it wraps the real response body, and below go-containerregistry's
 	// digest verification so that a reassembled layer is still verified end to end
-	var base http.RoundTripper = baseTransport
+	base := baseTransport
 	if reopen != nil {
 		base = newResumableTransport(baseTransport, reopen)
 	}
