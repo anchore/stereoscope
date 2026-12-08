@@ -301,7 +301,8 @@ func Test_getTransport_haxProxyCfg(t *testing.T) {
 	}
 }
 
-func pushRandomRegistryImage(t *testing.T, registryHost, repo, tag string) {
+// pushRandomRegistryImage pushes to a plain HTTP registry, unless given the transport for a TLS one.
+func pushRandomRegistryImage(t *testing.T, registryHost, repo, tag string, options ...remote.Option) {
 	t.Helper()
 
 	repoTag := repo + ":" + tag
@@ -324,7 +325,7 @@ func pushRandomRegistryImage(t *testing.T, registryHost, repo, tag string) {
 	ref, err := name.ParseReference(repoTag, opts...)
 	require.NoError(t, err)
 
-	remoteopts := []remote.Option{remote.WithUserAgent("syft-test-util")}
+	remoteopts := append([]remote.Option{remote.WithUserAgent("syft-test-util")}, options...)
 	err = remote.Write(ref, img, remoteopts...)
 	require.NoError(t, err)
 
@@ -453,7 +454,8 @@ func Test_RegistryProvider_blobResumeCanBeDisabled(t *testing.T) {
 	require.NoError(t, err)
 
 	enabled := newEffectiveURLTransport(nil)
-	prepareRemoteOptions(context.Background(), ref, image.RegistryOptions{}, nil, enabled)
+	_, err = prepareRemoteOptions(context.Background(), ref, image.RegistryOptions{}, nil, enabled)
+	require.NoError(t, err)
 
 	resumable, ok := enabled.base.(*resumableTransport)
 	require.True(t, ok, "resuming is on by default")
@@ -461,7 +463,8 @@ func Test_RegistryProvider_blobResumeCanBeDisabled(t *testing.T) {
 	assert.Positive(t, resumable.idleTimeout, "a read that falls silent is on a clock")
 
 	disabled := newEffectiveURLTransport(nil)
-	prepareRemoteOptions(context.Background(), ref, image.RegistryOptions{DisableBlobResume: true}, nil, disabled)
+	_, err = prepareRemoteOptions(context.Background(), ref, image.RegistryOptions{DisableBlobResume: true}, nil, disabled)
+	require.NoError(t, err)
 
 	assert.IsType(t, &http.Transport{}, disabled.base,
 		"DisableBlobResume removes the transport, and the idle clock and reopen client with it")
