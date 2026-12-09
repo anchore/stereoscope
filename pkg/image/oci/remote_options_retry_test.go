@@ -312,7 +312,7 @@ func Test_prepareRemoteOptions_retryTransportPlacement(t *testing.T) {
 			assert.Nil(t, retryOptions(registryOptions))
 		}
 
-		assert.IsType(t, &http.Transport{}, build(t, image.RegistryOptions{DisableBlobResume: true}))
+		assertBaseTransport(t, build(t, image.RegistryOptions{DisableBlobResume: true}))
 	})
 
 	t.Run("set, the retry sits above the resumable transport", func(t *testing.T) {
@@ -332,8 +332,18 @@ func Test_prepareRemoteOptions_retryTransportPlacement(t *testing.T) {
 	t.Run("set with resuming off, the retry sits on the base transport", func(t *testing.T) {
 		retry, ok := build(t, image.RegistryOptions{RetryAttempts: 2, DisableBlobResume: true}).(*retryTransport)
 		require.True(t, ok)
-		assert.IsType(t, &http.Transport{}, retry.inner)
+		assertBaseTransport(t, retry.inner)
 	})
+}
+
+// assertBaseTransport asserts that rt is the base transport behind nothing but the check of the
+// redirects a client follows, which every transport of the provider sits on.
+func assertBaseTransport(t *testing.T, rt http.RoundTripper, msgAndArgs ...any) {
+	t.Helper()
+
+	check, ok := rt.(*redirectCheckTransport)
+	require.True(t, ok, msgAndArgs...)
+	assert.IsType(t, &http.Transport{}, check.inner, msgAndArgs...)
 }
 
 func Test_RegistryProvider_aSingleAttemptDoesNotDisableBlobResume(t *testing.T) {

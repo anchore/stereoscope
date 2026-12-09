@@ -65,6 +65,13 @@ func ParseRepository(repositoryStr string, registryOptions image.RegistryOptions
 // built for reads. A push made with the options loses go-containerregistry's retry of a whole blob
 // upload, and a request whose body cannot be replayed is not retried at all.
 //
+// Every redirect a request made with the options follows is checked before it is sent, the registry
+// ping go-containerregistry makes before any other request included, and one to an address the
+// registry may not lead to fails with an error wrapping ErrAddressNotAllowed: a link-local (the
+// instance metadata service of most clouds among them), unspecified or multicast address, a loopback
+// address for a registry not on loopback, or a private address without
+// image.RegistryOptions.AllowPrivateAddresses.
+//
 // With image.RegistryOptions.AllowPrivateAddresses set, the transport follows a redirect to a private
 // address, and answers a bearer challenge whose realm is on one, where go-containerregistry would
 // refuse to. What it will not be led to fails with an error wrapping ErrAddressNotAllowed, or with
@@ -112,6 +119,9 @@ func RemoteOptions(ctx context.Context, ref name.Reference, registryOptions imag
 // With image.RegistryOptions.RequireHTTPS set, the round tripper refuses any request that is not
 // https, as RemoteOptions does.
 //
+// Every redirect a request made through the round tripper follows is checked as it is for
+// RemoteOptions, the ping transport.NewWithContext makes included.
+//
 // With image.RegistryOptions.AllowPrivateAddresses set, the round tripper follows a redirect to a
 // private address and answers a bearer challenge whose realm is on one, as RemoteOptions does. A
 // registry with such a realm then looks to transport.NewWithContext like one that asks for no
@@ -140,7 +150,7 @@ func RegistryTransport(ctx context.Context, registry name.Registry, registryOpti
 		return nil, nil, err
 	}
 
-	guarded := allowPrivateAddresses(requireHTTPS(baseTransport, registryOptions), registryName, registryOptions, userAgent(),
+	guarded := allowPrivateAddresses(checkRedirects(requireHTTPS(baseTransport, registryOptions), registryName, registryOptions), registryName, registryOptions, userAgent(),
 		func(context.Context) (authn.Authenticator, error) { return authenticator, nil })
 
 	return transport.NewUserAgent(registryRoundTripper(guarded, registryOptions), userAgent()), authenticator, nil

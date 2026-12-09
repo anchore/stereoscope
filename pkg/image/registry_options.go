@@ -73,8 +73,13 @@ type RegistryOptions struct {
 	// They may never name a link-local address (169.254/16, which holds the instance metadata
 	// service of most clouds, and fe80::/10), fd00:ec2::254, a multicast or unspecified address, or
 	// an address written in a form that cannot be told apart from one of those. Those stay refused,
-	// as does everything else go-containerregistry refuses. Nothing it allows today is narrowed, and
-	// a host given by name is treated as it is without this option, whatever it resolves to.
+	// as does everything else go-containerregistry refuses, and a host given by name is treated as it
+	// is without this option, whatever it resolves to.
+	//
+	// Set or not, every redirect a request to the registry follows is held to these rules, with
+	// private addresses refused unless this is set. That includes the unauthenticated GET /v2/ ping
+	// go-containerregistry sends before anything else, whose redirects it follows without any check
+	// of its own.
 	//
 	// A redirect to a private address is followed for at most 10 hops, each held to the same rule,
 	// and none of them is sent the Authorization header of the request that was redirected. When a

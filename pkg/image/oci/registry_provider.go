@@ -242,8 +242,10 @@ func prepareRemoteOptions(ctx context.Context, ref name.Reference, registryOptio
 	}
 
 	// beneath everything that issues a request on the registry's behalf, the resume included, so
-	// that a redirect or token realm on a private address is treated the same wherever it turns up
-	baseTransport := allowPrivateAddresses(requireHTTPS(transportForRegistry, registryOptions), registryName, registryOptions, userAgent, credentials)
+	// that a redirect or token realm on a private address is treated the same wherever it turns up,
+	// and every redirect a client follows is checked, go-containerregistry's ping included
+	guarded := checkRedirects(requireHTTPS(transportForRegistry, registryOptions), registryName, registryOptions)
+	baseTransport := allowPrivateAddresses(guarded, registryName, registryOptions, userAgent, credentials)
 
 	// a resumed blob is reissued through its own client, authenticated the same way as the pull
 	var reopen reopenClientFunc

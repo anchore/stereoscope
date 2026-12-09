@@ -466,7 +466,7 @@ func Test_RegistryProvider_blobResumeCanBeDisabled(t *testing.T) {
 	_, err = prepareRemoteOptions(context.Background(), ref, image.RegistryOptions{DisableBlobResume: true}, nil, disabled)
 	require.NoError(t, err)
 
-	assert.IsType(t, &http.Transport{}, disabled.base,
+	assertBaseTransport(t, disabled.base,
 		"DisableBlobResume removes the transport, and the idle clock and reopen client with it")
 }
 

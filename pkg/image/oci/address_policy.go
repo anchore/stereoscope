@@ -8,9 +8,14 @@ import (
 	"strings"
 )
 
-// ErrAddressNotAllowed is returned, wrapped, when a registry reached with
-// image.RegistryOptions.AllowPrivateAddresses sends the provider on to an address the option does
-// not cover, partway through a redirect or token exchange the provider had taken on.
+// ErrAddressNotAllowed is returned, wrapped, when a registry redirects a request to an address it may
+// not lead to: one that is link-local (the instance metadata service of most clouds among them),
+// unspecified or multicast, a loopback address for a registry that is not on loopback, or a private
+// address unless image.RegistryOptions.AllowPrivateAddresses is set. Every redirect a request made
+// through the provider's transport follows is checked, go-containerregistry's registry ping
+// included. It is also returned when a registry reached with AllowPrivateAddresses sends the provider
+// on to an address the option does not cover, partway through a redirect or token exchange the
+// provider had taken on.
 var ErrAddressNotAllowed = errors.New("address not allowed")
 
 // ec2MetadataV6 is the instance metadata service of EC2 over IPv6. it sits inside fc00::/7, so
@@ -105,6 +110,43 @@ func (p addressPolicy) permits(origin, target *url.URL) error {
 	case hostLoopback:
 		if !onLoopback(origin.Hostname()) {
 			return fmt.Errorf("%w: %q is not on loopback and may not lead to the loopback address %q",
+				ErrAddressNotAllowed, clip(origin.Host), clip(target.Host))
+		}
+	}
+
+	return nil
+}
+
+// permitsRedirect returns nil when a redirect followed by a client may take a request that began at
+// origin, made on behalf of the registry at registryHost (a host name, without its port), on to
+// target, and otherwise an error wrapping ErrAddressNotAllowed that names no more of either than its
+// host.
+//
+// it is what go-containerregistry's checkRedirectSSRF (as of v0.22.1) refuses, made a little stricter:
+// a redirect to another host that is a private, loopback, link-local, unspecified or multicast
+// address literal, the IPv6 instance metadata service, or a host that might be an address in a
+// spelling classifyHost does not read. a loopback address is allowed to a registry on loopback, and a
+// private one when allowPrivate is set. the scheme is not looked at, as it is not upstream.
+func permitsRedirect(origin, target *url.URL, registryHost string, allowPrivate bool) error {
+	host := target.Hostname()
+
+	// the registry's own host is where the caller chose to send requests
+	if strings.EqualFold(host, origin.Hostname()) || (registryHost != "" && strings.EqualFold(host, registryHost)) {
+		return nil
+	}
+
+	switch classifyHost(host) {
+	case hostForbidden:
+		return fmt.Errorf("%w: %q redirected to %q, which is a link-local, unspecified or multicast address, or one in a form that is not accepted",
+			ErrAddressNotAllowed, clip(origin.Host), clip(target.Host))
+	case hostLoopback:
+		if !onLoopback(registryHost) {
+			return fmt.Errorf("%w: %q redirected to the loopback address %q, and the registry is not on loopback",
+				ErrAddressNotAllowed, clip(origin.Host), clip(target.Host))
+		}
+	case hostPrivate:
+		if !allowPrivate {
+			return fmt.Errorf("%w: %q redirected to the private address %q, which RegistryOptions.AllowPrivateAddresses is not set to allow",
 				ErrAddressNotAllowed, clip(origin.Host), clip(target.Host))
 		}
 	}
