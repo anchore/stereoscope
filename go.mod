@@ -5,9 +5,9 @@ go 1.26.8
 require (
 	github.com/GoogleCloudPlatform/docker-credential-gcr v2.0.5+incompatible
 	github.com/adrg/xdg v0.5.3
-	github.com/anchore/go-collections v0.1.1
-	github.com/anchore/go-homedir v0.1.1
-	github.com/anchore/go-logger v0.2.0
+	github.com/anchore/go-collections v0.1.2-0.20261216152128-3c02214c9228
+	github.com/anchore/go-homedir v0.1.2-0.20261204170512-8c568b2f6d99
+	github.com/anchore/go-logger v0.2.1-0.20261218155401-4fa30c88d7fd
 	github.com/awslabs/amazon-ecr-credential-helper/ecr-login v0.13.0
 	github.com/bmatcuk/doublestar/v4 v4.10.7
 	github.com/containerd/containerd/v2 v2.4.3
@@ -37,7 +37,7 @@ require (
 )
 
 require (
-	github.com/anchore/go-sync v0.1.2
+	github.com/anchore/go-sync v0.1.3-0.20261216152138-21b2a6121c53
 	go.podman.io/image/v5 v5.42.1
 	go.podman.io/storage v1.65.1
 	golang.org/x/tools v0.54.0
