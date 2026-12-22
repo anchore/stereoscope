@@ -313,15 +313,214 @@ func literalParent(glob string) (file.Path, bool) {
 	return file.Path(parent), true
 }
 
+type searchMemo struct {
+	sc           searchContext
+	requiredDirs []string
+	sortedLinks  map[node.ID][]node.ID
+	dirSegs      map[node.ID]map[string]struct{}
+	linkSegs     map[node.ID]map[string]struct{}
+	filtered     map[nodeDirKey][]node.ID
+}
+
+type nodeDirKey struct {
+	nodeID  node.ID
+	missing string
+}
+
+func newSearchMemo(sc searchContext, glob string) *searchMemo {
+	return &searchMemo{
+		sc:           sc,
+		requiredDirs: requiredLiteralDirSegments(glob),
+		sortedLinks:  make(map[node.ID][]node.ID),
+		dirSegs:      make(map[node.ID]map[string]struct{}),
+		linkSegs:     make(map[node.ID]map[string]struct{}),
+		filtered:     make(map[nodeDirKey][]node.ID),
+	}
+}
+
+// requiredLiteralDirSegments extracts non-basename directory segments from glob
+// that have no wildcards, character classes, escapes, or enclosing braces, so
+// every path matching glob must contain each returned segment literally.
+func requiredLiteralDirSegments(glob string) []string {
+	parts := strings.Split(glob, "/")
+	if len(parts) <= 1 {
+		return nil
+	}
+	var req []string
+	seen := make(map[string]struct{})
+	braceDepth := 0
+	for _, seg := range parts[:len(parts)-1] {
+		for i := 0; i < len(seg); i++ {
+			switch seg[i] {
+			case '{':
+				braceDepth++
+			case '}':
+				if braceDepth > 0 {
+					braceDepth--
+				}
+			}
+		}
+		if braceDepth > 0 || seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if strings.ContainsAny(seg, "*?[]{}\\") {
+			continue
+		}
+		if _, ok := seen[seg]; !ok {
+			seen[seg] = struct{}{}
+			req = append(req, seg)
+		}
+	}
+	return req
+}
+
+func (m *searchMemo) linksFor(nodeID node.ID) []node.ID {
+	if cached, ok := m.sortedLinks[nodeID]; ok {
+		return cached
+	}
+	set := m.sc.linkBackwardRefs[nodeID]
+	if len(set) == 0 {
+		m.sortedLinks[nodeID] = nil
+		return nil
+	}
+	sorted := set.Sorted()
+	m.sortedLinks[nodeID] = sorted
+	return sorted
+}
+
+func addPathSegments(dst map[string]struct{}, p string) {
+	for _, seg := range strings.Split(p, "/") {
+		if seg != "" {
+			dst[seg] = struct{}{}
+		}
+	}
+}
+
+func pathContainsSegment(p, target string) bool {
+	start := 0
+	for start <= len(p) {
+		idx := strings.IndexByte(p[start:], '/')
+		var seg string
+		if idx < 0 {
+			seg = p[start:]
+			start = len(p) + 1
+		} else {
+			seg = p[start : start+idx]
+			start += idx + 1
+		}
+		if seg == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *searchMemo) collectLinkSegs(linkSrcID node.ID, dst map[string]struct{}, seen map[node.ID]bool) {
+	if seen[linkSrcID] {
+		return
+	}
+	seen[linkSrcID] = true
+	pfn := m.sc.tree.tree.Node(linkSrcID)
+	if pfn == nil {
+		return
+	}
+	linkPath := string(pfn.(*filenode.FileNode).RealPath)
+	addPathSegments(dst, linkPath)
+	if !strings.HasPrefix(linkPath, "/") {
+		linkPath = "/" + linkPath
+	}
+	for i := nextSegment(linkPath, 1); i > 0; i = nextSegment(linkPath, i+1) {
+		prefix := file.Path(linkPath[:i])
+		na, err := m.sc.tree.file(prefix)
+		if err != nil || !na.HasFileNode() {
+			continue
+		}
+		for _, nextLinkID := range m.linksFor(na.FileNode.ID()) {
+			m.collectLinkSegs(nextLinkID, dst, seen)
+		}
+	}
+}
+
+func (m *searchMemo) segsForLink(linkSrcID node.ID) map[string]struct{} {
+	if cached, ok := m.linkSegs[linkSrcID]; ok {
+		return cached
+	}
+	segs := make(map[string]struct{})
+	m.collectLinkSegs(linkSrcID, segs, make(map[node.ID]bool))
+	m.linkSegs[linkSrcID] = segs
+	return segs
+}
+
+func (m *searchMemo) segsForDir(nodeID node.ID) map[string]struct{} {
+	if cached, ok := m.dirSegs[nodeID]; ok {
+		return cached
+	}
+	segs := make(map[string]struct{})
+	for _, linkSrcID := range m.linksFor(nodeID) {
+		for s := range m.segsForLink(linkSrcID) {
+			segs[s] = struct{}{}
+		}
+	}
+	m.dirSegs[nodeID] = segs
+	return segs
+}
+
+// candidateLinks returns the sorted backward links for nodeID that could possibly
+// satisfy requiredDirs when combined with remain. When pruning is unsafe (e.g.
+// no required literal directories), it returns all sorted backward links.
+func (m *searchMemo) candidateLinks(nodeID node.ID, remain string, canPrune bool) []node.ID {
+	allLinks := m.linksFor(nodeID)
+	if !canPrune || len(allLinks) == 0 || len(m.requiredDirs) == 0 {
+		return allLinks
+	}
+	var missing []string
+	for _, req := range m.requiredDirs {
+		if !pathContainsSegment(remain, req) {
+			missing = append(missing, req)
+		}
+	}
+	if len(missing) == 0 {
+		return allLinks
+	}
+	key := nodeDirKey{nodeID: nodeID, missing: strings.Join(missing, "\x00")}
+	if cached, ok := m.filtered[key]; ok {
+		return cached
+	}
+	dirSegs := m.segsForDir(nodeID)
+	for _, req := range missing {
+		if _, ok := dirSegs[req]; !ok {
+			m.filtered[key] = nil
+			return nil
+		}
+	}
+	var kept []node.ID
+	for _, linkSrcID := range allLinks {
+		lSegs := m.segsForLink(linkSrcID)
+		match := true
+		for _, req := range missing {
+			if _, ok := lSegs[req]; !ok {
+				match = false
+				break
+			}
+		}
+		if match {
+			kept = append(kept, linkSrcID)
+		}
+	}
+	m.filtered[key] = kept
+	return kept
+}
+
 func (sc searchContext) firstMatchingReferences(glob string, entries []IndexEntry) ([]file.Resolution, error) {
 	// the index spans all layers, so drop entries that are not the node actually at their path in this tree
 	// (e.g. a lower layer's file that was since overwritten). Otherwise the path resolves to whatever lives
 	// there now, which may not match the property the entry was indexed by, and is duplicated per layer.
 	nodes := sc.fileNodesInTree(entries)
+	memo := newSearchMemo(sc, glob)
 
 	var references []file.Resolution
 	for _, fn := range nodes {
-		ref, err := sc.firstMatchingReference(glob, string(fn.RealPath))
+		ref, err := sc.firstPathToNodeWithMemo(file.PathSet{}, glob, string(fn.RealPath), "", memo, true, false)
 		if err != nil {
 			return nil, err
 		}
@@ -350,6 +549,10 @@ func matchesGlob(ref file.Resolution, glob string) (bool, error) {
 // * testing the provided path, returning the path if matching
 // * expanding parent paths, replacing paths that are symlinks
 func (sc searchContext) firstPathToNode(observedPaths file.PathSet, glob string, symlinkCheckedPath, suffix string) (*file.Resolution, error) {
+	return sc.firstPathToNodeWithMemo(observedPaths, glob, symlinkCheckedPath, suffix, nil, false, false)
+}
+
+func (sc searchContext) firstPathToNodeWithMemo(observedPaths file.PathSet, glob string, symlinkCheckedPath, suffix string, memo *searchMemo, isRoot, canPrune bool) (*file.Resolution, error) {
 	fullPath := file.Path(symlinkCheckedPath)
 	if suffix != "" {
 		if strings.HasPrefix(suffix, "/") {
@@ -375,6 +578,9 @@ func (sc searchContext) firstPathToNode(observedPaths file.PathSet, glob string,
 		return nil, err
 	}
 	if ref != nil {
+		if isRoot && memo != nil {
+			canPrune = len(ref.LinkResolutions) == 0
+		}
 		matches, err := matchesGlob(*ref, glob)
 		if err != nil {
 			return nil, err
@@ -383,6 +589,8 @@ func (sc searchContext) firstPathToNode(observedPaths file.PathSet, glob string,
 		if matches {
 			return ref, nil
 		}
+	} else if isRoot && memo != nil {
+		canPrune = false
 	}
 
 	// the first segment should is always an absolute path, starting with /, ensure it does here
@@ -418,7 +626,13 @@ func (sc searchContext) firstPathToNode(observedPaths file.PathSet, glob string,
 
 		// check all paths to the node that are linked to any parent dir. IDs are paths, so sorting makes the first
 		// matching link path (and therefore the search result) the same from run to run
-		for _, linkSrcID := range sc.linkBackwardRefs[nodeID].Sorted() {
+		var links []node.ID
+		if memo != nil {
+			links = memo.candidateLinks(nodeID, remain, canPrune)
+		} else {
+			links = sc.linkBackwardRefs[nodeID].Sorted()
+		}
+		for _, linkSrcID := range links {
 			pfn := sc.tree.tree.Node(linkSrcID)
 			if pfn == nil {
 				log.WithFields("id", nodeID, "parent", linkSrcID).Trace("found non-existent parent link")
@@ -426,7 +640,7 @@ func (sc searchContext) firstPathToNode(observedPaths file.PathSet, glob string,
 			}
 
 			linkPath := string(pfn.(*filenode.FileNode).RealPath)
-			ref, err = sc.firstPathToNode(observedPaths, glob, linkPath, remain)
+			ref, err = sc.firstPathToNodeWithMemo(observedPaths, glob, linkPath, remain, memo, false, canPrune)
 			if ref != nil || err != nil {
 				return ref, err
 			}
