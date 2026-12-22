@@ -104,9 +104,9 @@ func (p *registryImageProvider) Provide(ctx context.Context) (*image.Image, erro
 		return nil, err
 	}
 
-	ref, err := name.ParseReference(p.imageStr, prepareReferenceOptions(p.registryOptions)...)
+	ref, err := ParseRegistryReference(p.imageStr, p.registryOptions)
 	if err != nil {
-		return nil, fmt.Errorf("unable to parse registry reference=%q: %+v", p.imageStr, err)
+		return nil, fmt.Errorf("unable to parse registry reference=%q: %w", p.imageStr, err)
 	}
 
 	platform := defaultPlatformIfNil(p.platform)
@@ -116,23 +116,26 @@ func (p *registryImageProvider) Provide(ctx context.Context) (*image.Image, erro
 		p.effectiveTransport = newEffectiveURLTransport(nil)
 	}
 
-	options := prepareRemoteOptions(ctx, ref, p.registryOptions, platform, p.effectiveTransport)
+	options, err := prepareRemoteOptions(ctx, ref, p.registryOptions, platform, p.effectiveTransport)
+	if err != nil {
+		return nil, err
+	}
 
 	descriptor, err := remote.Get(ref, options...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get image descriptor from registry: %+v", err)
+		return nil, fmt.Errorf("failed to get image descriptor from registry: %w", err)
 	}
 
 	p.finalizePlatform(descriptor, &platform)
 
 	img, err := descriptor.Image()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get image from registry: %+v", err)
+		return nil, fmt.Errorf("failed to get image from registry: %w", err)
 	}
 
 	c, err := img.ConfigFile()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get image config from registry: %+v", err)
+		return nil, fmt.Errorf("failed to get image config from registry: %w", err)
 	}
 
 	if err := validatePlatform(platform, c.OS, c.Architecture, c.Variant); err != nil {
@@ -206,12 +209,10 @@ func prepareReferenceOptions(registryOptions image.RegistryOptions) []name.Optio
 	return options
 }
 
-func prepareRemoteOptions(ctx context.Context, ref name.Reference, registryOptions image.RegistryOptions, p *image.Platform, effectiveTransport *effectiveURLTransport) (options []remote.Option) {
+func prepareRemoteOptions(ctx context.Context, ref name.Reference, registryOptions image.RegistryOptions, p *image.Platform, effectiveTransport *effectiveURLTransport) (options []remote.Option, err error) {
 	options = append(options, remote.WithContext(ctx))
 
-	// Set the user agent to indicate what binary is making the request
-	// (e.g. syft, grype)
-	userAgent := os.Args[0]
+	userAgent := userAgent()
 	options = append(options, remote.WithUserAgent(userAgent))
 
 	if p != nil {
@@ -221,47 +222,115 @@ func prepareRemoteOptions(ctx context.Context, ref name.Reference, registryOptio
 	registryName := ref.Context().RegistryStr()
 
 	// note: the authn.Authenticator and authn.Keychain options are mutually exclusive, only one may be provided.
-	// If no explicit authenticator can be found, check if explicit Keychain has been provided, and if not, then
-	// fallback to the default keychain. With the authenticator also comes the option to configure TLS transport.
-	authenticator := registryOptions.Authenticator(registryName)
-	keychain := registryOptions.Keychain
-
-	switch {
-	case authenticator != nil:
+	authenticator, keychain := selectAuth(registryName, registryOptions)
+	if authenticator != nil {
 		options = append(options, remote.WithAuth(authenticator))
-	case keychain != nil:
+	} else {
 		options = append(options, remote.WithAuthFromKeychain(keychain))
-	default:
-		// use the Keychain specified from a docker config file.
-		log.Debugf("no registry credentials configured for %q, using the default keychain", registryName)
-		keychain = authn.DefaultKeychain
-		options = append(options, remote.WithAuthFromKeychain(keychain))
-	}
-
-	tlsConfig, err := registryOptions.TLSConfig(registryName)
-	if err != nil {
-		log.Warnf("unable to configure TLS transport: %v", err)
 	}
 
 	// one base transport, so the pull and any resume share a connection pool
-	baseTransport := getTransport(tlsConfig)
+	transportForRegistry, err := newBaseTransport(registryName, registryOptions)
+	if err != nil {
+		return nil, err
+	}
+	credentials := func(ctx context.Context) (authn.Authenticator, error) {
+		if authenticator != nil {
+			return authenticator, nil
+		}
+		return authn.Resolve(ctx, keychain, ref.Context())
+	}
+
+	// beneath everything that issues a request on the registry's behalf, the resume included, so
+	// that a redirect or token realm on a private address is treated the same wherever it turns up,
+	// and every redirect a client follows is checked, go-containerregistry's ping included
+	guarded := checkRedirects(requireHTTPS(transportForRegistry, registryOptions), registryName, registryOptions)
+	baseTransport := allowPrivateAddresses(guarded, registryName, registryOptions, userAgent, credentials)
 
 	// a resumed blob is reissued through its own client, authenticated the same way as the pull
 	var reopen reopenClientFunc
 	if !registryOptions.DisableBlobResume {
-		reopen = reopenClient(ref, baseTransport, userAgent, func(ctx context.Context) (authn.Authenticator, error) {
-			if authenticator != nil {
-				return authenticator, nil
-			}
-			return authn.Resolve(ctx, keychain, ref.Context())
-		})
+		reopen = reopenClient(ref, baseTransport, userAgent, credentials)
 	}
 
 	// Use our custom transport that captures effective URLs after redirects
 	rt := getTransportWithEffectiveURL(baseTransport, effectiveTransport, reopen)
+	if policy, ok := retryPolicyFor(registryOptions); ok {
+		// directly above the resumable transport, where go-containerregistry's own retry (switched
+		// off by retryOptions) would otherwise be the next thing up. everything the options are used
+		// for passes through here, the registry ping and token exchange included. the requests a
+		// resume makes do not: they go out through the reopen client, on the stall budget it has
+		effectiveTransport.base = newRetryTransport(effectiveTransport.base, policy)
+	}
 	options = append(options, remote.WithTransport(rt))
+	options = append(options, retryOptions(registryOptions)...)
 
-	return options
+	return options, nil
+}
+
+// userAgent names the binary making the request (e.g. syft, grype).
+func userAgent() string {
+	return os.Args[0]
+}
+
+// selectAuth picks what requests to a registry are authenticated with, and returns exactly one of
+// the two: the authenticator of an explicit credential when one is found, failing that the explicit
+// Keychain, and failing that the default keychain, which reads the docker config file, or anonymous
+// access when the caller ruled the default keychain out.
+func selectAuth(registryName string, registryOptions image.RegistryOptions) (authn.Authenticator, authn.Keychain) {
+	if authenticator := registryOptions.Authenticator(registryName); authenticator != nil {
+		return authenticator, nil
+	}
+
+	if registryOptions.Keychain != nil {
+		return nil, registryOptions.Keychain
+	}
+
+	if registryOptions.DisableDefaultKeychain {
+		// an authenticator rather than nothing, which go-containerregistry would also take for
+		// anonymous, so that a resumed blob is reissued anonymously as well instead of resolving
+		// against a nil keychain
+		log.Debugf("no usable registry credentials found for %q, using anonymous access", registryName)
+
+		return authn.Anonymous, nil
+	}
+
+	log.Debugf("no registry credentials configured for %q, using the default keychain", registryName)
+
+	return nil, authn.DefaultKeychain
+}
+
+// newBaseTransport builds the transport every request to a registry ends up on, with the TLS
+// settings selected for it and the timeouts the caller asked for. settings that cannot be loaded are
+// an error, unless the caller asked for plain HTTP outright.
+func newBaseTransport(registryName string, registryOptions image.RegistryOptions) (*http.Transport, error) {
+	if registryOptions.RequireHTTPS && registryOptions.InsecureUseHTTP {
+		return nil, errSchemeOptionsContradict
+	}
+
+	tlsConfig, err := registryOptions.TLSConfig(registryName)
+	if err != nil {
+		// formatted rather than wrapped. a missing CA file or client certificate is a not-exist error,
+		// and callers that try several providers in turn (syft, for one) take a not-exist error to
+		// mean the user's input was not found here and drop its message
+		err = fmt.Errorf("unable to configure TLS transport for registry %q: %v", registryName, err)
+
+		// carrying on would verify the registry against the system roots alone and present no client
+		// certificate, which is not what was asked for and at best fails later with an x509 or 401
+		// error that hides the real cause. a caller that asked for plain HTTP outright is the
+		// exception: the settings may never be used, and where the registry does turn out to answer
+		// over TLS the defaults carried on with are no weaker than the ones that could not be loaded
+		if !registryOptions.InsecureUseHTTP {
+			return nil, err
+		}
+		log.Warn(err)
+		tlsConfig = nil
+	}
+
+	baseTransport := getTransport(tlsConfig)
+	applyTransportTimeouts(baseTransport, registryOptions)
+
+	return baseTransport, nil
 }
 
 // reopenClient lazily builds the client a resumed blob request is reissued through. it authenticates
@@ -329,11 +398,11 @@ func getTransport(tlsConfig *tls.Config) *http.Transport {
 	return rt
 }
 
-func getTransportWithEffectiveURL(baseTransport *http.Transport, effectiveTransport *effectiveURLTransport, reopen reopenClientFunc) http.RoundTripper {
+func getTransportWithEffectiveURL(baseTransport http.RoundTripper, effectiveTransport *effectiveURLTransport, reopen reopenClientFunc) http.RoundTripper {
 	// resume large blob downloads that the registry drops mid-stream. this must sit closest to
 	// the base transport so that it wraps the real response body, and below go-containerregistry's
 	// digest verification so that a reassembled layer is still verified end to end
-	var base http.RoundTripper = baseTransport
+	base := baseTransport
 	if reopen != nil {
 		base = newResumableTransport(baseTransport, reopen)
 	}

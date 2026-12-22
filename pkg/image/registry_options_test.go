@@ -2,6 +2,7 @@ package image
 
 import (
 	"crypto/x509"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -571,4 +572,17 @@ func TestRegistryOptions_TLSConfig_rootCAs(t *testing.T) {
 			assert.True(t, tt.want.Equal(got.RootCAs))
 		})
 	}
+}
+
+func TestRegistryOptions_TLSConfig_wrapsCAReadError(t *testing.T) {
+	// a directory whose name matches the CA glob is found and then cannot be read as a file, which
+	// is the one way to fail the read after the stat has passed
+	caDir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(caDir, "sub.pem"), 0o700))
+
+	_, err := RegistryOptions{CAFileOrDir: caDir}.TLSConfig("registry.example.com")
+
+	require.ErrorContains(t, err, "could not read CA certificate")
+	var pathErr *fs.PathError
+	require.ErrorAs(t, err, &pathErr)
 }
