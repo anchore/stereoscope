@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+	"github.com/containerd/platforms"
 	"github.com/docker/cli/cli/config"
 	configTypes "github.com/docker/cli/cli/config/types"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -470,16 +471,21 @@ func (p *daemonImageProvider) validatePlatform(i client.ImageInspectResult) erro
 		return fmt.Errorf("image has unexpected architecture %q, which differs from the user specified architecture %q", i.Architecture, p.platform.Architecture)
 	}
 
-	// note: there is no architecture variant captured in inspect responses
+	// a platform also runs images built for older variants, and the daemon pulls those for it, so only a newer
+	// variant is a mismatch. An image may leave the variant out, and Podman never reports it.
+	actual := ocispec.Platform{OS: i.Os, Architecture: i.Architecture, Variant: i.Variant}
+	if p.platform.Variant != "" && i.Variant != "" && !platforms.Only(*p.ociPlatform()).Match(actual) {
+		return fmt.Errorf("image has unexpected architecture variant %q, which differs from the user specified variant %q", i.Variant, p.platform.Variant)
+	}
 
 	return nil
 }
 
 func withInspectMetadata(i client.ImageInspectResult) (metadata []image.AdditionalMetadata) {
+	// architecture and variant are not overridden: the config of the saved image already has both
 	metadata = append(metadata,
 		image.WithTags(i.RepoTags...),
 		image.WithRepoDigests(i.RepoDigests...),
-		image.WithArchitecture(i.Architecture, ""), // since we don't have variant info from the image directly, we don't report it
 		image.WithOS(i.Os),
 	)
 	return metadata
