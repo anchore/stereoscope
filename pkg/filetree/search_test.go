@@ -1407,6 +1407,28 @@ func realPaths(refs []file.Resolution) []string {
 	return paths
 }
 
+func Test_searchContext_SearchByGlob_rootChildren(t *testing.T) {
+	tree := New()
+	idx := NewIndex()
+
+	addIndexed(t, idx, tree, "/top.txt", file.Metadata{Type: file.TypeRegular})
+	addIndexed(t, idx, tree, "/sub", file.Metadata{Type: file.TypeDirectory})
+	addIndexed(t, idx, tree, "/sub/nested.txt", file.Metadata{Type: file.TypeRegular})
+
+	// the children of the root directory are listed like those of any other directory
+	for glob, want := range map[string][]string{
+		"/*":     {"/sub", "/top.txt"},
+		"*":      {"/sub", "/top.txt"},
+		"/sub/*": {"/sub/nested.txt"},
+	} {
+		t.Run(glob, func(t *testing.T) {
+			refs, err := NewSearchContext(tree, idx).SearchByGlob(glob)
+			require.NoError(t, err)
+			require.Equal(t, want, realPaths(refs))
+		})
+	}
+}
+
 func Test_searchContext_nilIndex(t *testing.T) {
 	tree := New()
 	_, err := tree.AddFile("/path/to/file.txt")

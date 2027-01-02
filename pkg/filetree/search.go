@@ -307,6 +307,10 @@ func (sc searchContext) searchByParentBasename(request searchRequest) ([]file.Re
 // expression of its own, so that it names exactly one path.
 func literalParent(glob string) (file.Path, bool) {
 	parent, _ := splitAtBasename(glob)
+	if parent == "" && strings.HasPrefix(glob, "/") {
+		// the glob is for the children of the root directory
+		parent = "/"
+	}
 	if !strings.HasPrefix(parent, "/") || !exactMatch(parent) {
 		return "", false
 	}
